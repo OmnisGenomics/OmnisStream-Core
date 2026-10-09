@@ -170,6 +170,9 @@
               postPatch = installSpec;
               buildPhase = ''
                 runHook preBuild
+                export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
+                export RUST_TEST_THREADS="$NIX_BUILD_CORES"
+                export RAYON_NUM_THREADS="$NIX_BUILD_CORES"
                 ${command}
                 runHook postBuild
               '';
