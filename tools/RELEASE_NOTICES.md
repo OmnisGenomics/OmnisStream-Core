@@ -34,3 +34,15 @@ The two MIT files in `tools/notice-sources/` preserve the upstream copyright and
 | r-efi 5.3.0 | [License choices and authors](https://github.com/r-efi/r-efi/blob/97b55bed1c2c91dcbf787674849f05337ff80b33/AUTHORS) |
 
 For zstd-sys, retain the bundled Zstandard BSD notice. The C header `zstd/lib/zstd.h` grants a choice between that license and GPLv2. For libsqlite3-sys the Rust wrapper and bundled [SQLite](https://www.sqlite.org/copyright.html) have separate terms. These cases apply only where the components are present.
+
+## Check the toolchain separately
+
+The Rust standard library can bring in dependencies outside this workspace's
+Cargo.lock. For binary distribution, record the active `rustc -vV`, target and
+package source. Inspect the linked libraries and retain the corresponding
+upstream notices with the build. Review any distribution patches and native
+libraries separately. For official rustc archives, start with
+`share/doc/rust/COPYRIGHT.html`, `COPYRIGHT-library.html` and `licenses/`
+under the compiler's installation prefix. Collect them from the build stage
+before reducing an image to runtime files. The Cargo notice generator does
+not perform this step.
