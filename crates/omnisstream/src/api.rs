@@ -97,6 +97,8 @@ impl Reader {
         &self.manifest
     }
 
+    /// Verify each stored part before emitting its logical bytes. A later error
+    /// can leave a verified prefix in the writer. Discard output on error.
     pub fn cat(&self, out: &mut impl Write) -> Result<(), ReaderError> {
         crate::reader::cat(&self.manifest, &self.resolver, out)
     }
@@ -105,6 +107,8 @@ impl Reader {
         crate::reader::verify(&self.manifest, &self.resolver)
     }
 
+    /// Verify the full stored bytes of each overlapping part. Untouched parts
+    /// are not read. As with cat, discard any partial output on error.
     pub fn range(&self, offset: u64, len: u64, out: &mut impl Write) -> Result<(), ReaderError> {
         crate::reader::range(&self.manifest, &self.resolver, offset, len, out)
     }

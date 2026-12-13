@@ -287,17 +287,6 @@ fn write_object_parallel(
         anyhow::bail!("manifest has no parts");
     }
 
-    let obj_len = manifest.object_length();
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-
-    let out = File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    out.set_len(obj_len)
-        .with_context(|| format!("sizing {}", out_path.display()))?;
-    let out = Arc::new(out);
-
     let default_jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -313,6 +302,18 @@ fn write_object_parallel(
         .build()
         .context("building worker pool")?;
 
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temp = tempfile::Builder::new()
+        .prefix(".omnisstream-restore-")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temporary output in {}", parent.display()))?;
+    temp.as_file().set_len(manifest.object_length())?;
+    let out = Arc::new(temp.as_file().try_clone()?);
+
     pool.install(|| {
         parts.par_iter().try_for_each(|p| -> anyhow::Result<()> {
             let mut w = OffsetWriter::new(Arc::clone(&out), p.offset);
@@ -321,6 +322,14 @@ fn write_object_parallel(
         })
     })?;
 
+    drop(out);
+    temp.as_file().sync_all()?;
+    temp.persist(out_path)
+        .with_context(|| format!("publishing {}", out_path.display()))?;
+    #[cfg(unix)]
+    File::open(parent)?
+        .sync_all()
+        .with_context(|| format!("output published but failed to sync {}", parent.display()))?;
     Ok(())
 }
 
@@ -848,5 +857,38 @@ mod tests {
         let mut out = Vec::new();
         reader.cat(&mut out).unwrap();
         assert_eq!(out, b"bbbbb-22222-yyyyy");
+    }
+
+    #[test]
+    fn failed_restore_keeps_destination_and_cleans_up_temporary_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let input = dir.path().join("input.bin");
+        std::fs::write(&input, b"firstlast").unwrap();
+        let res = omnisstream::ingest_file(&repo, &input, 5).unwrap();
+        let reader = reader_for_manifest(
+            Some(&repo),
+            load_manifest(&res.manifest_path).unwrap(),
+            &res.manifest_path,
+        )
+        .unwrap();
+        let target = dir.path().join("results");
+        std::fs::create_dir(&target).unwrap();
+        let out = target.join("result");
+        let parts = repo.join("parts");
+        std::fs::rename(&parts, dir.path().join("offline")).unwrap();
+        for jobs in [1, 2] {
+            assert!(write_object_parallel(&reader, &out, Some(jobs)).is_err());
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+            std::fs::write(&out, b"previous").unwrap();
+            assert!(write_object_parallel(&reader, &out, Some(jobs)).is_err());
+            assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+            std::fs::remove_file(&out).unwrap();
+        }
+        std::fs::rename(dir.path().join("offline"), parts).unwrap();
+        std::fs::write(&out, b"previous").unwrap();
+        write_object_parallel(&reader, &out, Some(2)).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"firstlast");
     }
 }
