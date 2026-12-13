@@ -8,14 +8,14 @@ the repository.
 
 - Rust stable toolchain with Cargo.
 - Git with submodule support.
-- Python 3 for the reference validator.
+- Python 3.11 or newer for the reference validator.
 - Optional: a virtual environment if you want the `omnisstream-validate` console
   command instead of using `PYTHONPATH`.
 
 ## Clone And Enter The Repository
 
 ```sh
-git clone <repo-url> OmnisStream-Core
+git clone https://github.com/OmnisGenomics/OmnisStream-Core.git OmnisStream-Core
 cd OmnisStream-Core
 git submodule update --init --recursive
 ```
@@ -47,7 +47,7 @@ dependencies in a virtual environment, then run the unit tests from
 cd spec/omnisstream-spec
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -e tools/validator
+pip install -e tools/validator 'protobuf>=6.30.2'
 python -m unittest discover -s tools/validator/tests
 ```
 
