@@ -10,7 +10,57 @@ use crate::object_version::{compute_object_version, ObjectVersionEntry};
 use crate::part_store::PartStore;
 use crate::pb::omnisstream::v1 as pbv1;
 
+/// Compact metadata for the version-pinned Service. No stored bytes or verification results.
+#[doc(hidden)]
+pub struct ReadIndex {
+    pub object_id: Box<str>,
+    pub commit_id: Option<Box<str>>,
+    pub version: String,
+    pub object_length: u64,
+    pub parts: Box<[ReadPart]>,
+}
+
+#[doc(hidden)]
+pub struct ReadPart {
+    pub part_number: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub stored_length: u64,
+    pub compression: i32,
+    pub relative_path: Box<str>,
+    pub digest: [u8; 32],
+    pub crc32c: u32,
+}
+
 impl Manifest {
+    /// Project the already decoded protobuf after validating all part metadata.
+    /// The caller still has to bind object and version and verify every payload.
+    #[doc(hidden)]
+    pub fn native_read_index(&self) -> Result<ReadIndex, ReaderError> {
+        let version = self.native_object_version()?.to_hex();
+        let pb = self.pb();
+        let mut parts = Vec::with_capacity(pb.parts.len());
+        for p in &pb.parts {
+            parts.push(ReadPart {
+                part_number: p.part_number,
+                offset: p.offset,
+                length: p.length,
+                stored_length: p.stored_length,
+                compression: p.compression,
+                relative_path: p.relative_path.as_str().into(),
+                digest: *blake3_digest_from_part(p)?.as_bytes(),
+                crc32c: crc32c_digest_from_part(p)?.value(),
+            });
+        }
+        Ok(ReadIndex {
+            object_id: pb.object_id.as_str().into(),
+            commit_id: pb.commit.as_ref().map(|c| c.commit_id.as_str().into()),
+            version,
+            object_length: pb.object_length,
+            parts: parts.into_boxed_slice(),
+        })
+    }
+
     /// Recompute the native repository version from the ordered part list.
     /// This checks metadata only. Reads must still verify the stored bytes.
     #[doc(hidden)]

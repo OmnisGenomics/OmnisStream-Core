@@ -42,13 +42,29 @@ Each read stages the requested portion of an uncompressed part or the full
 stored bytes of a compressed part. Snapshots larger than 8 MiB spill to
 temporary storage. Concurrent reads can each require this space.
 
-`get-object` reconstructs into a sibling temporary file, syncs it and
+`get-object` reconstructs into a temporary file on the same filesystem, syncs it and
 atomically replaces the destination after all workers succeed. A directory
 sync error after replacement is reported separately. On Unix the replacement
 is private (mode 0600 with a typical umask). Previous permissions and
-ownership are not copied. Killing a restore can leave a partial
-`.omnisstream-restore-*` file. Remove it after confirming its writer has
-stopped.
+ownership are not copied.
+
+On Linux, use a trusted, readable local output directory supporting directory
+locks, hard links and atomic rename. Each job holds a lock on a private
+directory. A record binds its device and inode to the temporary output and
+an additional hard link keeps that inode alive. The link shares storage.
+After an interruption, rerun `get-object` targeting the same parent directory.
+Before allocating payload space it reclaims recognized abandoned jobs,
+including ones interrupted immediately after publication. Check the restored
+file against the trusted source. Concurrent successful restores to one
+destination use last-rename-wins ordering.
+
+Live jobs, unrecognized files and ambiguous ownership records are left alone.
+An interruption before ownership registration can leave an empty job or
+incomplete record. Inspect these manually. Older preview files and restores
+on other platforms require manual cleanup after confirming ownership and
+worker exit. Never delete files by prefix alone. Namespace recovery does
+not establish power-loss durability or protect against a hostile directory
+owner.
 
 For repeated reads of a single version up to 64 MiB, the
 [verified ranges example](crates/omnisstream/examples/verified_ranges.rs)

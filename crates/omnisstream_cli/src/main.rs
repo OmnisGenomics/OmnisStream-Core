@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod restore;
+
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -302,6 +305,9 @@ fn write_object_parallel(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    #[cfg(target_os = "linux")]
+    let temp = restore::Job::new(parent).context("preparing private restore job")?;
+    #[cfg(not(target_os = "linux"))]
     let temp = tempfile::Builder::new()
         .prefix(".omnisstream-restore-")
         .tempfile_in(parent)
