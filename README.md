@@ -49,9 +49,14 @@ is private (mode 0600 with a typical umask). Previous permissions and
 ownership are not copied.
 
 On Linux, use a trusted, readable local output directory supporting directory
-locks, hard links and atomic rename. Each job holds a lock on a private
+locks, hard links, user extended attributes and atomic rename. The CLI
+checks attribute support before writing output. Each job locks a private
 directory. A record binds its device and inode to the temporary output and
 an additional hard link keeps that inode alive. The link shares storage.
+A synced user attribute binds the private directory to its name, device,
+inode and owner. It survives removal of the final owner file and disappears
+when the directory is removed. Recovery can therefore finish removing a
+marked empty directory without guessing who created it.
 After an interruption, rerun `get-object` targeting the same parent directory.
 Before allocating payload space it reclaims recognized abandoned jobs,
 including ones interrupted immediately after publication. Check the restored

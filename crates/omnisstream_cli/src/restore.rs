@@ -1,6 +1,8 @@
 //! Linux, trusted local output directories. Never infer ownership from age or a PID.
 //! An exclusive directory lock lives through the final rename. Only the exact
 //! recorded inode in a private job directory is eligible for reclamation.
+use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+use rustix::io::Errno;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -10,6 +12,32 @@ const PREFIX: &str = ".omnisstream-restore-v2-";
 const ANCHOR: &str = "anchor";
 const DATA: &str = "output";
 const OWNER: &str = "owner";
+
+// This attribute follows the locked inode through owner unlink and vanishes
+// atomically at directory deletion. Never infer ownership from a vacant name.
+const MARKER: &str = "user.omnisstream.restore.v2";
+
+fn marker(path: &Path, meta: &Metadata) -> io::Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+    Ok(format!(
+        "{} {} {} {name}",
+        meta.dev(),
+        meta.ino(),
+        meta.uid()
+    ))
+}
+
+fn mark(dir: &File, value: &str) -> io::Result<()> {
+    fsetxattr(dir, MARKER, value.as_bytes(), XattrFlags::CREATE).map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("setting Linux restore ownership attribute: {e}"),
+        )
+    })
+}
 
 fn identity(dir: &Metadata, data: &Metadata) -> String {
     format!(
@@ -37,6 +65,7 @@ impl Job {
             .tempdir_in(parent)?;
         let dir = File::open(scratch.path())?;
         dir.lock()?;
+        mark(&dir, &marker(scratch.path(), &dir.metadata()?)?)?;
         let data = File::create_new(scratch.path().join(DATA))?;
         data.set_permissions(fs::Permissions::from_mode(0o600))?;
         // Keep the inode pinned across publication and cleanup. A replacement
@@ -114,7 +143,24 @@ fn reclaim(path: &Path, dir: &File) -> io::Result<()> {
         return Ok(());
     }
     let owner = path.join(OWNER);
-    let record = fs::symlink_metadata(&owner)?;
+    let expected = marker(path, &meta)?;
+    let mut buf = [0u8; 128];
+    let marked = match fgetxattr(dir, MARKER, &mut buf[..]) {
+        Ok(n) if buf[..n] == *expected.as_bytes() => true,
+        Err(Errno::NODATA) => false,
+        Ok(_) | Err(Errno::RANGE | Errno::NOTSUP) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let record = match fs::symlink_metadata(&owner) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // Only rmdir can complete this state. Never touch contents here.
+            if marked && fs::read_dir(path)?.next().is_none() {
+                fs::remove_dir(path)?;
+            }
+            return Ok(());
+        }
+        res => res?,
+    };
     if !record.is_file() || record.uid() != meta.uid() || record.nlink() != 1 || record.len() > 128
     {
         return Ok(());
@@ -164,6 +210,12 @@ fn reclaim(path: &Path, dir: &File) -> io::Result<()> {
     if original.is_some() {
         fs::remove_file(anchor)?;
     }
+    // Upgrade a validated pre-marker job. Sync even on retries of an
+    // interrupted upgrade before deleting the last in-directory record.
+    if !marked {
+        mark(dir, &expected)?;
+    }
+    dir.sync_all()?;
     fs::remove_file(owner)?;
     fs::remove_dir(path)
 }
@@ -204,5 +256,55 @@ mod tests {
         let j = Job::new(root.path()).unwrap();
         fs::write(j.path.join(OWNER), b"incomplete").unwrap();
         assert!(abandon(j).join(DATA).exists());
+    }
+
+    fn empty_job(j: &Job) {
+        for name in [DATA, ANCHOR, OWNER] {
+            fs::remove_file(j.path.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn recover_only_the_locked_marked_empty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let plain = p.join(format!("{PREFIX}0000000000000000"));
+        fs::DirBuilder::new().create(&plain).unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o700)).unwrap();
+        let j = Job::new(p).unwrap();
+        empty_job(&j);
+        recover(p).unwrap();
+        assert!(j.path.exists()); // still locked
+        assert!(!abandon(j).exists());
+        assert!(plain.is_dir());
+    }
+
+    #[test]
+    fn stale_marker_or_extra_contents_cannot_authorize_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let j = Job::new(p).unwrap();
+        empty_job(&j);
+        let extra = j.path.join("keep");
+        fs::write(&extra, b"unrelated").unwrap();
+        assert!(abandon(j).exists());
+        assert_eq!(fs::read(extra).unwrap(), b"unrelated");
+
+        let j = Job::new(p).unwrap();
+        empty_job(&j);
+        let old = marker(&j.path, &j._lock.metadata().unwrap()).unwrap();
+        fs::remove_dir(&j.path).unwrap();
+        fs::create_dir(&j.path).unwrap();
+        fs::set_permissions(&j.path, fs::Permissions::from_mode(0o700)).unwrap();
+        mark(&File::open(&j.path).unwrap(), &old).unwrap();
+        assert!(abandon(j).exists());
+    }
+
+    #[test]
+    fn intact_legacy_record_allows_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let j = Job::new(root.path()).unwrap();
+        rustix::fs::fremovexattr(&j._lock, MARKER).unwrap();
+        assert!(!abandon(j).exists());
     }
 }

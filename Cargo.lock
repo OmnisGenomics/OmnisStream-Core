@@ -476,6 +476,7 @@ dependencies = [
  "clap",
  "omnisstream",
  "rayon",
+ "rustix",
  "tempfile",
  "tracing-subscriber",
 ]
