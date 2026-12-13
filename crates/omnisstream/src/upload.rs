@@ -162,7 +162,9 @@ impl UploadManager {
                 upload_id: session.upload_id.clone(),
                 state: pbv1::UploadSessionState::Complete as i32,
                 created_unix_ms: session.created_unix_ms,
-                updated_unix_ms: session.updated_unix_ms,
+                // Legacy recovery set the committed time but left the last
+                // PUT timestamp in session.json. The manifest uses commit time.
+                updated_unix_ms: session.committed_unix_ms.unwrap_or(session.updated_unix_ms),
                 tags: Default::default(),
                 extensions: Default::default(),
             }),
@@ -519,6 +521,20 @@ mod tests {
         let (_m1, v1) = uploads.complete(&upload_id).unwrap();
         let (_m2, v2) = uploads.complete(&upload_id).unwrap();
         assert_eq!(v1, v2);
+    }
+
+    #[test]
+    fn replay_accepts_the_legacy_recovery_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PartStore::new(dir.path().join("parts")).unwrap();
+        let uploads = UploadManager::new(dir.path().join("uploads"), store).unwrap();
+        let id = uploads.create("fixture").unwrap();
+        uploads.put_part(&id, 1, b"hello").unwrap();
+        let original = uploads.complete(&id).unwrap();
+        let mut recovered = uploads.load_session(&id).unwrap();
+        recovered.updated_unix_ms = recovered.committed_unix_ms.unwrap() - 1;
+        uploads.save_session(&id, &recovered).unwrap();
+        assert_eq!(uploads.complete(&id).unwrap(), original);
     }
 
     #[test]
