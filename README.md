@@ -10,6 +10,14 @@ C interface share the same storage format.
 > and follow the [verification and recovery instructions](https://github.com/OmnisGenomics/OmnisStream-Core/issues/9)
 > before trusting an export. This branch is under qualification.
 
+## Try the corrective preview
+
+[Run a local FASTQ round trip](docs/try-fix-1.md) with the
+[fix.1 source release](https://github.com/OmnisGenomics/OmnisStream-Core/releases/tag/preview-2026-12-12-fix.1).
+Check a selected byte range, compare the restored file with its original and
+test corruption rejection. [Report setup time and integration friction](docs/try-fix-1.md#report-the-integration-cost).
+Use disposable copies while the preview is under evaluation.
+
 The canonical specification is vendored as a git submodule at `spec/omnisstream-spec`.
 
 For a local benchmark, see the `omnisstream_bench` crate. The custom ingest
@@ -112,7 +120,7 @@ nix build
 nix flake check
 ```
 
-## Quick start with release artifacts
+## Verify Core build archives
 
 **Using v0.1.0?** Follow the [corrected checksum instructions](docs/releases/v0.1.0/README.md).
 The original manifests contain escaped line breaks. Use the files there to verify
