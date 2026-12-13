@@ -45,6 +45,10 @@ printf 'Verified slice and restored file in %s\n' "$sample"
 
 Both comparisons should be silent. Record the elapsed time when the final confirmation appears. For a second trial, change the input to a disposable copy of a public single-end FASTQ. Use its basename in `get-object` and compare your chosen range against the original at the same offset.
 
+## Measured trade-offs
+
+[Read the public FASTQ comparison](adoption-003.md) before choosing a storage layout. The preview preserved existing restore destinations under interruption. Sparse reads were slower than server-side SHA-256, and four indexed gzip copies used less space.
+
 ## Operating limits
 
 - Keep a trusted original and trusted manifest. A valid read checks the parts touched. Audit the complete object separately.
