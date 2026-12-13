@@ -1,153 +1,80 @@
-# OmnisStream Core
+# OmnisStream
 
-Store a byte stream in content-addressed parts, verify it against a manifest,
-and reconstruct the full object or a byte range. The Rust library, CLI and
-C interface share the same storage format.
+**Apache 2.0 · Developer preview · 12 December 2026**
 
-The canonical specification is vendored as a git submodule at `spec/omnisstream-spec`.
+OmnisStream stores data in content-addressed parts. A manifest describes how the
+parts fit together and how to check their integrity. Read an entire object, fetch
+a byte range or verify a transfer without changing the original file format.
 
-For a local benchmark, see the `omnisstream_bench` crate. The custom ingest
-backend API remains experimental.
+This source preview includes all five components. The first example uses genomics
+data and runs on one Linux machine. The storage engine works with arbitrary bytes.
 
-## What’s in here
+## Try a FASTQ round trip
 
-* Core data model and hashing
-* Manifest and payload verification
-* Storage primitives used by higher level services
-* CLI for inspecting and validating spec vectors
-
-## Repository layout
-
-* `spec/omnisstream-spec`  Spec submodule plus test vectors
-* `crates/`  Workspace crates
-* `omnisstream_cli`  CLI crate (invoked via Cargo during development)
-
-## Prerequisites
-
-* Nix with flakes enabled
-* Git with submodules enabled for direct Cargo development
-
-## First run for operators
-
-Start with [docs/first-run.md](docs/first-run.md) for the supported clone,
-submodule, validation, CLI, and troubleshooting path.
-
-For the short path:
+Start in the extracted source directory. On Linux x86-64, install a current
+stable Rust toolchain with Cargo, Git, a C/C++ build toolchain, Python 3.11+
+and GNU coreutils. The first build needs network access for public dependencies
+unless they are already cached. No account, cloud storage or sample download
+is required.
 
 ```sh
-git submodule update --init --recursive
-nix build
-nix flake check
-cd spec/omnisstream-spec
+sh try-preview.sh
+```
+
+The script verifies source checksums, builds the Rust commands with locked
+dependencies, checks two manifest examples and runs a temporary HTTP server on
+loopback. It writes 30,000 synthetic FASTQ records across two parts, reconstructs
+the original bytes and checks a 32-byte read spanning the boundary. Finally,
+it changes one byte in a temporary part and checks that both readers reject it.
+
+A successful run ends with this message.
+
+```text
+Verified 1,320,000 bytes, a cross-part range and corruption rejection.
+```
+
+The test removes the temporary data and stops the server. Local builds remain
+in `target/debug/` for further experiments. To verify the source separately,
+run `sha256sum --strict -c SHA256SUMS` before editing it.
+
+## Explore the stack
+
+| Component | What to try |
+| --- | --- |
+| [Spec](spec/) | Validate protobuf manifests using the Python reference validator and deterministic test vectors. |
+| [Core](core/) | Use the Rust library, CLI or [C interface](core/include/omnisstream_ffi.h) to store, verify and reconstruct objects. |
+| [Adapters](adapters/) | Import uncompressed four-line FASTQ while preserving record boundaries. |
+| [Service](service/) | Serve stored parts and objects over HTTP and request byte ranges. See the [deployment guidance](service/docs/SECURITY_POSTURE.md). |
+| [Performance](performance/) | Compare positional reads and Linux io_uring using the [benchmark instructions](performance/BENCH_RUNBOOK.md). |
+
+## Run the Python validator
+
+This optional step needs Python venv and pip. It runs independently of the Rust
+build. Use the standalone Spec directory for the validator.
+
+```sh
 python3 -m venv .venv
-. .venv/bin/activate
-pip install -e tools/validator 'protobuf>=6.30.2'
-python -m unittest discover -s tools/validator/tests
+.venv/bin/python -m pip install ./spec/tools/validator
+.venv/bin/python -m unittest discover -s spec/tools/validator/tests
+.venv/bin/omnisstream-validate spec/test-vectors/vector-minimal/manifest.pb --base-dir spec/test-vectors/vector-minimal
 ```
 
-If the validator package is installed from `spec/omnisstream-spec`, the
-`omnisstream-validate` command can be used directly for manifest checks.
-Run `bash scripts/check-first-run-docs.sh` to verify the first-run documentation
-still references supported commands.
+## Preview limits
 
-## Get the spec submodule
+- Use manifest versions in the 0.1.x series. The API and disk format may evolve.
+- Use uncompressed FASTQ for this workflow. Seekable Zstd reconstruction remains experimental.
+- The local demo uses POSIX I/O. The Performance binaries retain their original
+  Cargo names. Running the optional io_uring tests requires a compatible kernel
+  and permission to register buffers. This preview makes no throughput claims.
+- The release includes source and small deterministic test fixtures. It has no
+  prebuilt executables, container images or production deployment certification.
 
-```sh
-git submodule update --init --recursive
-```
+## Feedback and license
 
-## Build
+Report reproducible issues in [OmnisStream-Core](https://github.com/OmnisGenomics/OmnisStream-Core/issues).
+Include the preview tag, platform, the command you ran and a small synthetic
+example. Keep sample data and credentials out of reports.
 
-```sh
-nix build
-```
-
-## Test
-
-```sh
-nix flake check
-```
-
-## Quick start with release artifacts
-
-**Using v0.1.0?** Follow the [corrected checksum instructions](docs/releases/v0.1.0/README.md).
-The original manifests contain escaped line breaks. Use the files there to verify
-the original ZIP and its contents.
-
-For subsequent builds, download the ZIPs and their checksums
-from the same release.
-
-Linux x86_64: `omnisstream-vX.Y.Z-x86_64-unknown-linux-gnu.zip`
-
-Verify the archive before extraction. Use an empty destination and check
-the files inside before running the CLI. Run this in a directory containing the single Linux ZIP and the corresponding
-SHA256SUMS file produced by the local release build.
-
-```sh
-set -eu
-sha256sum --strict -c SHA256SUMS
-dest=$(mktemp -d)
-unzip -q ./*.zip -d "$dest"
-(
-  cd "$dest"
-  sha256sum --strict -c SHA256SUMS
-  ./omnisstream version
-  ./omnisstream --help
-)
-```
-
-Build the release archive with `nix build .#release-archive`. It includes
-the project license, NOTICE and [dependency notices](tools/RELEASE_NOTICES.md).
-
-## CLI (development)
-
-Run the workspace CLI crate:
-
-```sh
-cargo run -p omnisstream_cli -- --help
-```
-
-## Examples (spec vectors)
-
-Inspect a manifest:
-
-```sh
-cargo run -p omnisstream_cli -- inspect spec/omnisstream-spec/test-vectors/vector-minimal/manifest.pb
-```
-
-Verify stored payload bytes against the manifest hashes:
-
-```sh
-cargo run -p omnisstream_cli -- verify spec/omnisstream-spec/test-vectors/vector-minimal/manifest.pb
-```
-
-Reconstruct object bytes (writes raw bytes to stdout):
-
-```sh
-cargo run -p omnisstream_cli -- cat spec/omnisstream-spec/test-vectors/vector-minimal/manifest.pb > /tmp/vector-minimal.out
-```
-
-Read an arbitrary byte range:
-
-```sh
-cargo run -p omnisstream_cli -- range spec/omnisstream-spec/test-vectors/vector-minimal/manifest.pb 4 5
-```
-
-## Common dev checks
-
-CI runs these through `nix flake check`. For direct Cargo development, enter
-the flake shell first:
-
-```sh
-nix develop
-cargo check
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-```
-
-## License
-
-This repository is licensed under the Apache License, Version 2.0. See LICENSE.
-
-The specification is vendored as a git submodule at spec/omnisstream-spec and is licensed separately. See spec/omnisstream-spec/LICENSE.
+OmnisGenomics publishes the first-party source under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution and [SOURCES.md](SOURCES.md) for version pins
+and the scope of this snapshot. Third-party material retains its own terms.

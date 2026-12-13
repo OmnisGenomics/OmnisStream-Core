@@ -1,0 +1,7 @@
+.git
+target
+bench_out
+dist
+result*
+.env
+.env.*

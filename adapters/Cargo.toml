@@ -1,0 +1,29 @@
+[workspace]
+members = [
+  "crates/omnisstream_framing",
+  "crates/omnisstream_fastq",
+  "crates/omnisstream_adapters_cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/OmnisGenomics/OmnisStream-Core/tree/preview-2026-12-12/adapters"
+
+[workspace.dependencies]
+anyhow = "1.0.95"
+blake3 = "1.5.5"
+clap = { version = "4.5.23", features = ["derive"] }
+crc32c = "0.6.8"
+hex = "0.4.3"
+omnisstream = { git = "https://github.com/OmnisGenomics/OmnisStream-Core", tag = "v0.1.0" }
+prost = "0.13.4"
+prost-build = "0.13.5"
+protoc-bin-vendored = "3.1.0"
+serde = { version = "1.0.216", features = ["derive"] }
+serde_json = "1.0.134"
+tempfile = "3.14.0"
+zstd = "0.13.2"
+

@@ -1,0 +1,16 @@
+[package]
+name = "omnisstream_adapters_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "omnisstream-adapters"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+omnisstream_fastq = { path = "../omnisstream_fastq" }
+

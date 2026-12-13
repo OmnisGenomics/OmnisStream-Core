@@ -1,0 +1,8 @@
+schema_version = 1
+
+# This repo (omnisstream-service) version.
+this_repo_version = "0.1.0"
+
+# OmnisStream-Core git tag used by this repo (and expected by CI).
+omnisstream_core_tag = "v0.1.0"
+

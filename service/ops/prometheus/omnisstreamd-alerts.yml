@@ -1,0 +1,104 @@
+groups:
+  - name: omnisstreamd
+    rules:
+      - alert: OmnisStreamHigh5xxRate
+        expr: |
+          (
+            sum(rate(omnisstream_requests_total{status=~"500|other"}[5m]))
+            /
+            sum(rate(omnisstream_requests_total[5m]))
+          ) > 0.01
+          and
+          sum(rate(omnisstream_requests_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "omnisstreamd is serving elevated 5xx/other responses"
+          description: "HTTP error ratio > 1% for 10m (only evaluated when request rate > 1 rps)."
+
+      - alert: OmnisStreamQuotaRejects
+        expr: increase(omnisstream_quota_reject_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "omnisstreamd is rejecting writes due to quota"
+          description: "At least one upload request was rejected due to quota in the last 5 minutes."
+
+      - alert: OmnisStreamPartVerifyFailures
+        expr: increase(omnisstream_part_verify_fail_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "omnisstreamd detected part corruption during verification"
+          description: "Part digest verification failures increased in the last 5 minutes."
+
+      - alert: OmnisStreamScrubCorruptionDetected
+        expr: increase(omnisstream_scrub_verified_parts_total{result="corrupt"}[1h]) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "omnisstreamd scrubber detected corrupt parts"
+          description: "Scrubber verified at least one part as corrupt in the last hour."
+
+      - alert: OmnisStreamScrubHealFailures
+        expr: increase(omnisstream_scrub_heal_total{result="failure"}[1h]) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "omnisstreamd scrubber heal attempts are failing"
+          description: "Scrubber heal failures occurred in the last hour."
+
+      - alert: OmnisStreamReplicationQueueBacklog
+        expr: omnisstream_replication_queue_depth > 0
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "omnisstreamd replication queue is not draining"
+          description: "Replication queue depth stayed > 0 for 15 minutes."
+
+      - alert: OmnisStreamReplicationLagHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(omnisstream_replication_lag_seconds_bucket[5m])) by (peer, le)
+          ) > 300
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "omnisstreamd replication lag is high"
+          description: "p95 enqueue-to-ack replication lag > 300s for 15m."
+
+      - alert: OmnisStreamCatalogDbErrors
+        expr: increase(omnisstream_catalog_db_errors_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warn
+        annotations:
+          summary: "omnisstreamd catalog DB errors"
+          description: "Catalog database errors were observed in the last 10 minutes (catalog is non-blocking but should be investigated)."
+
+      - alert: OmnisStreamGcFailures
+        expr: increase(omnisstream_gc_runs_total{result="failure"}[1h]) > 0
+        for: 1m
+        labels:
+          severity: warn
+        annotations:
+          summary: "omnisstreamd GC run failures"
+          description: "One or more GC runs failed in the last hour."
+
+      - alert: OmnisStreamPartsSoftLimitExceeded
+        expr: omnisstream_parts_soft_exceeded == 1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "omnisstreamd parts_root exceeds soft watermark"
+          description: "parts_root is above the configured soft limit (GC may run more aggressively)."
+

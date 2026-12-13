@@ -1,0 +1,8 @@
+schema_version = 1
+
+# OmnisStream Performance workspace version.
+this_repo_version = "0.1.0"
+
+# OmnisStream-Core git tag used by this workspace.
+omnisstream_core_tag = "v0.1.0"
+

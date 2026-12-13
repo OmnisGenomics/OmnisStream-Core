@@ -1,0 +1,46 @@
+[package]
+name = "omnisstream_service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+async-stream.workspace = true
+crc32c.workspace = true
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hex.workspace = true
+libc.workspace = true
+lru.workspace = true
+prost.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+omnisstream = { git = "https://github.com/OmnisGenomics/OmnisStream-Core", tag = "v0.1.0" }
+omnisstream_service_uring = { path = "../omnisstream_service_uring" }
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
