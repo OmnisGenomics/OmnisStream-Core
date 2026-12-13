@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::fs_util::{fsync_dir, sync_file};
-use crate::hashing::{blake3_256_bytes, Blake3Digest, HashSummary};
+use crate::hashing::{blake3_256_bytes, hash_reader, Blake3Digest, HashSummary};
 
 #[cfg(all(feature = "group-commit", target_os = "linux"))]
 use std::sync::Arc;
@@ -62,16 +62,28 @@ impl PartStore {
         self.put_bytes_with_verified_digest(digest, bytes)
     }
 
+    // A filename alone is not evidence that the payload is intact. Leave a
+    // damaged shared part untouched for an explicit repair operation.
+    fn verify_existing(&self, digest: Blake3Digest) -> io::Result<()> {
+        if hash_reader(&mut self.open(digest)?)?.blake3_256 != digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stored part {} failed BLAKE3 verification", digest.to_hex()),
+            ));
+        }
+        Ok(())
+    }
+
     fn put_bytes_with_verified_digest(&self, digest: Blake3Digest, bytes: &[u8]) -> io::Result<()> {
         let final_path = self.path_for_digest(digest);
 
         #[cfg(all(feature = "group-commit", target_os = "linux"))]
         if let Some(batcher) = self.group_commit.as_ref() {
-            return self.put_bytes_with_digest_group_commit(batcher, &final_path, bytes);
+            return self.put_bytes_with_digest_group_commit(batcher, &final_path, digest, bytes);
         }
 
         if final_path.is_file() {
-            return Ok(());
+            return self.verify_existing(digest);
         }
 
         if let Some(parent) = final_path.parent() {
@@ -83,7 +95,7 @@ impl PartStore {
         tmp.as_file_mut().flush()?;
         sync_file(tmp.as_file())?;
 
-        self.rename_atomic_strict(tmp.into_temp_path(), &final_path)
+        self.rename_atomic_strict(tmp.into_temp_path(), &final_path, digest)
     }
 
     pub fn put_reader(&self, reader: &mut impl Read) -> io::Result<(Blake3Digest, HashSummary)> {
@@ -100,6 +112,7 @@ impl PartStore {
         }
 
         if final_path.is_file() {
+            self.verify_existing(digest)?;
             return Ok((digest, summary));
         }
 
@@ -109,7 +122,7 @@ impl PartStore {
 
         sync_file(tmp.as_file())?;
 
-        self.rename_atomic_strict(tmp.into_temp_path(), &final_path)?;
+        self.rename_atomic_strict(tmp.into_temp_path(), &final_path, digest)?;
         Ok((digest, summary))
     }
 
@@ -127,6 +140,7 @@ impl PartStore {
         &self,
         tmp_path: tempfile::TempPath,
         final_path: &Path,
+        digest: Blake3Digest,
     ) -> io::Result<()> {
         match std::fs::rename(&tmp_path, final_path) {
             Ok(()) => {
@@ -135,7 +149,7 @@ impl PartStore {
                 }
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.verify_existing(digest),
             Err(e) => Err(e),
         }
     }
@@ -164,10 +178,11 @@ impl PartStore {
         &self,
         batcher: &Arc<crate::group_commit::DurabilityBatcher>,
         final_path: &Path,
+        digest: Blake3Digest,
         bytes: &[u8],
     ) -> io::Result<()> {
         if self.ensure_durable_if_exists_group_commit(batcher, final_path)? {
-            return Ok(());
+            return self.verify_existing(digest);
         }
 
         if let Some(parent) = final_path.parent() {
@@ -184,6 +199,7 @@ impl PartStore {
             match std::fs::rename(&tmp_path, final_path) {
                 Ok(()) => Some(batcher.submit_write_locked()?),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    self.verify_existing(digest)?;
                     batcher.flush_if_pending_locked()?
                 }
                 Err(e) => return Err(e),
@@ -207,6 +223,7 @@ impl PartStore {
         let digest = summary.blake3_256;
 
         if self.ensure_durable_if_exists_group_commit(batcher, final_path)? {
+            self.verify_existing(digest)?;
             return Ok((digest, summary));
         }
 
@@ -220,6 +237,7 @@ impl PartStore {
             match std::fs::rename(&tmp_path, final_path) {
                 Ok(()) => Some(batcher.submit_write_locked()?),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    self.verify_existing(digest)?;
                     batcher.flush_if_pending_locked()?
                 }
                 Err(e) => return Err(e),
@@ -305,5 +323,30 @@ mod tests {
         let mut out = Vec::new();
         f.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"abc123");
+    }
+
+    #[test]
+    fn damaged_duplicates_are_not_silently_reused_or_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PartStore::new(dir.path()).unwrap();
+        let original = b"verified payload";
+        let digest = store.put_bytes(original).unwrap();
+        let path = store.path_for_digest(digest);
+        for bad in [
+            b"verified payloae".as_slice(),
+            b"verified",
+            b"verified payload!",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(
+                store.put_bytes(original).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                store.put_reader(&mut &original[..]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
     }
 }

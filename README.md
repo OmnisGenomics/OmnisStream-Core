@@ -4,12 +4,11 @@ Store a byte stream in content-addressed parts, verify it against a manifest,
 and reconstruct the full object or a byte range. The Rust library, CLI and
 C interface share the same storage format.
 
-**Try the full stack.** The [Apache 2.0 developer preview](https://github.com/OmnisGenomics/OmnisStream-Core/releases/tag/preview-2026-12-12)
-includes Spec, Core, Adapters, Service and Performance in one source archive.
-On Linux, follow the [quick start](https://github.com/OmnisGenomics/OmnisStream-Core/blob/preview-2026-12-12/README.md#try-a-fastq-round-trip)
-and run `sh try-preview.sh` from the extracted directory. The example uses
-synthetic FASTQ records to test reconstruction, HTTP range reads and corruption
-detection.
+> [!WARNING]
+> **Data integrity advisory** · Core v0.1.0 and the December 12 source preview
+> can return damaged data without an error. Keep original files, pause writes
+> and follow the [verification and recovery instructions](https://github.com/OmnisGenomics/OmnisStream-Core/issues/9)
+> before trusting an export. This branch is under qualification.
 
 The canonical specification is vendored as a git submodule at `spec/omnisstream-spec`.
 
@@ -22,6 +21,44 @@ backend API remains experimental.
 * Manifest and payload verification
 * Storage primitives used by higher level services
 * CLI for inspecting and validating spec vectors
+
+## Read integrity and restore behavior
+
+`cat`, `range` and the corresponding Rust reader methods check the stored
+length, CRC32C and BLAKE3 of every part they touch before returning bytes
+from it. A one-byte range can therefore read a full part. Use `verify` to
+check all parts, including ones outside a requested range. A failed stream
+may already contain a valid prefix. Discard that output on error.
+
+The `*-object` commands require an explicit `latest` pointer. They check the
+requested object ID and recompute the native version from the ordered part
+numbers, logical lengths and BLAKE3 digests, including relative-path parts.
+Keep a trusted copy of the selected version and metadata. A valid older
+pointer can still select older data. For a missing pointer or a store with
+external version names, reconcile against trusted records before using
+`verify`, `cat` or `range` with an explicit manifest path.
+
+Each read stages the requested portion of an uncompressed part or the full
+stored bytes of a compressed part. Snapshots larger than 8 MiB spill to
+temporary storage. Concurrent reads can each require this space.
+
+`get-object` reconstructs into a sibling temporary file, syncs it and
+atomically replaces the destination after all workers succeed. A directory
+sync error after replacement is reported separately. On Unix the replacement
+is private (mode 0600 with a typical umask). Previous permissions and
+ownership are not copied. Killing a restore can leave a partial
+`.omnisstream-restore-*` file. Remove it after confirming its writer has
+stopped.
+
+For repeated reads of a single version up to 64 MiB, the
+[verified ranges example](crates/omnisstream/examples/verified_ranges.rs)
+checks the entire object once and retains a private in-memory copy. The
+example prints BLAKE3 for each offset and length pair. Reload to observe
+changes on disk. This example leaves the default read behavior unchanged.
+
+```sh
+cargo run -p omnisstream --example verified_ranges -- "$REPO" "$MANIFEST" 0 5 4 5
+```
 
 ## Repository layout
 

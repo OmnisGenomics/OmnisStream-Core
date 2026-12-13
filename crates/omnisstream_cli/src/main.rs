@@ -103,8 +103,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::CatObject { object_id } => {
             let repo_root = repo_root.as_deref().unwrap_or_else(|| Path::new("."));
-            let manifest_path = resolve_object_manifest_path(repo_root, &object_id)?;
-            let manifest = load_manifest(&manifest_path)?;
+            let (manifest_path, manifest) = load_object_manifest(repo_root, &object_id)?;
             let reader = reader_for_manifest(Some(repo_root), manifest, &manifest_path)?;
             let mut stdout = std::io::stdout().lock();
             reader.cat(&mut stdout)?;
@@ -115,8 +114,7 @@ fn main() -> anyhow::Result<()> {
             jobs,
         } => {
             let repo_root = repo_root.as_deref().unwrap_or_else(|| Path::new("."));
-            let manifest_path = resolve_object_manifest_path(repo_root, &object_id)?;
-            let manifest = load_manifest(&manifest_path)?;
+            let (manifest_path, manifest) = load_object_manifest(repo_root, &object_id)?;
             let reader = reader_for_manifest(Some(repo_root), manifest, &manifest_path)?;
             write_object_parallel(&reader, &out, jobs)?;
         }
@@ -129,8 +127,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::VerifyObject { object_id } => {
             let repo_root = repo_root.as_deref().unwrap_or_else(|| Path::new("."));
-            let manifest_path = resolve_object_manifest_path(repo_root, &object_id)?;
-            let manifest = load_manifest(&manifest_path)?;
+            let (manifest_path, manifest) = load_object_manifest(repo_root, &object_id)?;
             let reader = reader_for_manifest(Some(repo_root), manifest, &manifest_path)?;
             let summary = reader.verify()?;
             eprintln!("ok: parts={} bytes={}", summary.parts, summary.bytes);
@@ -152,8 +149,7 @@ fn main() -> anyhow::Result<()> {
             len,
         } => {
             let repo_root = repo_root.as_deref().unwrap_or_else(|| Path::new("."));
-            let manifest_path = resolve_object_manifest_path(repo_root, &object_id)?;
-            let manifest = load_manifest(&manifest_path)?;
+            let (manifest_path, manifest) = load_object_manifest(repo_root, &object_id)?;
             let reader = reader_for_manifest(Some(repo_root), manifest, &manifest_path)?;
             let mut stdout = std::io::stdout().lock();
             reader.range(offset, len, &mut stdout)?;
@@ -165,8 +161,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::InspectObject { object_id } => {
             let repo_root = repo_root.as_deref().unwrap_or_else(|| Path::new("."));
-            let manifest_path = resolve_object_manifest_path(repo_root, &object_id)?;
-            let manifest = load_manifest(&manifest_path)?;
+            let (_, manifest) = load_object_manifest(repo_root, &object_id)?;
             print!("{}", manifest.inspect());
         }
         Command::Gc { force, print_ids } => {
@@ -287,17 +282,6 @@ fn write_object_parallel(
         anyhow::bail!("manifest has no parts");
     }
 
-    let obj_len = manifest.object_length();
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-
-    let out = File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    out.set_len(obj_len)
-        .with_context(|| format!("sizing {}", out_path.display()))?;
-    let out = Arc::new(out);
-
     let default_jobs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -313,6 +297,18 @@ fn write_object_parallel(
         .build()
         .context("building worker pool")?;
 
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temp = tempfile::Builder::new()
+        .prefix(".omnisstream-restore-")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temporary output in {}", parent.display()))?;
+    temp.as_file().set_len(manifest.object_length())?;
+    let out = Arc::new(temp.as_file().try_clone()?);
+
     pool.install(|| {
         parts.par_iter().try_for_each(|p| -> anyhow::Result<()> {
             let mut w = OffsetWriter::new(Arc::clone(&out), p.offset);
@@ -321,10 +317,18 @@ fn write_object_parallel(
         })
     })?;
 
+    drop(out);
+    temp.as_file().sync_all()?;
+    temp.persist(out_path)
+        .with_context(|| format!("publishing {}", out_path.display()))?;
+    #[cfg(unix)]
+    File::open(parent)?
+        .sync_all()
+        .with_context(|| format!("output published but failed to sync {}", parent.display()))?;
     Ok(())
 }
 
-fn resolve_object_manifest_path(repo_root: &Path, object_id: &str) -> anyhow::Result<PathBuf> {
+fn load_object_manifest(repo_root: &Path, object_id: &str) -> anyhow::Result<(PathBuf, Manifest)> {
     use std::path::Component;
 
     if object_id.trim().is_empty() {
@@ -352,49 +356,25 @@ fn resolve_object_manifest_path(repo_root: &Path, object_id: &str) -> anyhow::Re
     }
 
     let latest_path = object_dir.join("latest");
-    let object_version = if latest_path.is_file() {
-        std::fs::read_to_string(&latest_path)
-            .with_context(|| format!("reading {}", latest_path.display()))?
-            .trim()
-            .to_string()
-    } else {
-        let versions_dir = object_dir.join("versions");
-        let mut best: Option<String> = None;
-        for ent in std::fs::read_dir(&versions_dir)
-            .with_context(|| format!("reading {}", versions_dir.display()))?
-        {
-            let ent = ent?;
-            let ft = ent.file_type()?;
-            if !ft.is_dir() {
-                continue;
-            }
-            let name = ent.file_name();
-            let name = name.to_string_lossy();
-            let candidate = name.trim().to_string();
-            if candidate.is_empty() {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| candidate > *b) {
-                best = Some(candidate);
-            }
-        }
-        best.ok_or_else(|| anyhow::anyhow!("no versions found under {}", versions_dir.display()))?
-    };
-
-    if object_version.trim().is_empty() {
+    // A version directory can outlive an interrupted publication. Its digest
+    // gives no evidence that this version was ever selected as latest.
+    let latest = std::fs::read_to_string(&latest_path)
+        .with_context(|| format!("reading {}", latest_path.display()))?;
+    let object_version = latest.trim_ascii();
+    if object_version.is_empty() {
         anyhow::bail!(
             "invalid latest version (empty) for object {}",
             object_dir.display()
         );
     }
 
-    if !is_single_normal_path_component(&object_version) {
+    if !is_single_normal_path_component(object_version) {
         anyhow::bail!("invalid object version: {object_version:?}");
     }
 
     let manifest_path = object_dir
         .join("versions")
-        .join(&object_version)
+        .join(object_version)
         .join("manifest.pb");
     if !manifest_path.is_file() {
         anyhow::bail!(
@@ -403,7 +383,22 @@ fn resolve_object_manifest_path(repo_root: &Path, object_id: &str) -> anyhow::Re
         );
     }
 
-    Ok(manifest_path)
+    let manifest = load_manifest(&manifest_path)?;
+    anyhow::ensure!(
+        manifest.object_id() == object_id,
+        "manifest object ID does not match requested object {object_id:?}"
+    );
+    // The repository spec makes commit_id opaque. Check the parts themselves,
+    // even if a replacement manifest uses only relative paths. Keep this same
+    // decoded manifest for the read so a concurrent rename cannot swap it.
+    anyhow::ensure!(
+        manifest
+            .native_object_version()?
+            .to_hex()
+            .eq_ignore_ascii_case(object_version),
+        "manifest parts do not match requested version {object_version:?}"
+    );
+    Ok((manifest_path, manifest))
 }
 
 fn is_single_normal_path_component(value: &str) -> bool {
@@ -631,10 +626,9 @@ mod tests {
         std::fs::write(&input, input_bytes).unwrap();
 
         let res = omnisstream::ingest_file(&repo_root, &input, 5).unwrap();
-        let resolved = resolve_object_manifest_path(&repo_root, &res.object_id).unwrap();
+        let (resolved, manifest) = load_object_manifest(&repo_root, &res.object_id).unwrap();
         assert_eq!(resolved, res.manifest_path);
 
-        let manifest = load_manifest(&resolved).unwrap();
         let reader = reader_for_manifest(Some(&repo_root), manifest, &resolved).unwrap();
         let mut out = Vec::new();
         reader.cat(&mut out).unwrap();
@@ -666,7 +660,7 @@ mod tests {
         let repo_root = dir.path().join("repo");
         std::fs::create_dir_all(&repo_root).unwrap();
 
-        let err = resolve_object_manifest_path(&repo_root, "/etc/passwd").unwrap_err();
+        let err = load_object_manifest(&repo_root, "/etc/passwd").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("relative path"), "{msg}");
     }
@@ -679,7 +673,7 @@ mod tests {
         std::fs::create_dir_all(&object_dir).unwrap();
         std::fs::write(object_dir.join("latest"), "v1/nested").unwrap();
 
-        let err = resolve_object_manifest_path(&repo_root, "sample").unwrap_err();
+        let err = load_object_manifest(&repo_root, "sample").unwrap_err();
         let msg = err.to_string();
 
         assert!(msg.contains("invalid object version"), "{msg}");
@@ -848,5 +842,38 @@ mod tests {
         let mut out = Vec::new();
         reader.cat(&mut out).unwrap();
         assert_eq!(out, b"bbbbb-22222-yyyyy");
+    }
+
+    #[test]
+    fn failed_restore_keeps_destination_and_cleans_up_temporary_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let input = dir.path().join("input.bin");
+        std::fs::write(&input, b"firstlast").unwrap();
+        let res = omnisstream::ingest_file(&repo, &input, 5).unwrap();
+        let reader = reader_for_manifest(
+            Some(&repo),
+            load_manifest(&res.manifest_path).unwrap(),
+            &res.manifest_path,
+        )
+        .unwrap();
+        let target = dir.path().join("results");
+        std::fs::create_dir(&target).unwrap();
+        let out = target.join("result");
+        let parts = repo.join("parts");
+        std::fs::rename(&parts, dir.path().join("offline")).unwrap();
+        for jobs in [1, 2] {
+            assert!(write_object_parallel(&reader, &out, Some(jobs)).is_err());
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+            std::fs::write(&out, b"previous").unwrap();
+            assert!(write_object_parallel(&reader, &out, Some(jobs)).is_err());
+            assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+            std::fs::remove_file(&out).unwrap();
+        }
+        std::fs::rename(dir.path().join("offline"), parts).unwrap();
+        std::fs::write(&out, b"previous").unwrap();
+        write_object_parallel(&reader, &out, Some(2)).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"firstlast");
     }
 }

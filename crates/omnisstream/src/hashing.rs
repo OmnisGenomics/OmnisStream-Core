@@ -34,6 +34,11 @@ impl Blake3Digest {
         &self.0
     }
 
+    #[doc(hidden)]
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        blake3_256_bytes(bytes) == *self
+    }
+
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
     }
@@ -56,6 +61,14 @@ pub fn blake3_256_bytes(bytes: &[u8]) -> Blake3Digest {
 
 /// Computes CRC32C + BLAKE3-256 in a single streaming pass.
 pub fn hash_reader(reader: &mut impl Read) -> io::Result<HashSummary> {
+    hash_reader_with(reader, |_, _| Ok(()))
+}
+
+/// Observe the exact chunks being hashed without reopening the source.
+pub(crate) fn hash_reader_with(
+    reader: &mut impl Read,
+    mut consume: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<HashSummary> {
     let mut crc = 0_u32;
     let mut hasher = blake3::Hasher::new();
 
@@ -66,6 +79,7 @@ pub fn hash_reader(reader: &mut impl Read) -> io::Result<HashSummary> {
         if n == 0 {
             break;
         }
+        consume(len, &buf[..n])?;
         len += n as u64;
         crc = crc32c::crc32c_append(crc, &buf[..n]);
         hasher.update(&buf[..n]);

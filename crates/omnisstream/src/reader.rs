@@ -1,86 +1,30 @@
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use crate::hashing::{hash_reader, Blake3Digest, Crc32c, HashSummary};
+use crate::hashing::{hash_reader_with, Blake3Digest, Crc32c, HashSummary};
 use crate::manifest::{Manifest, ManifestValidationError};
+use crate::object_version::{compute_object_version, ObjectVersionEntry};
 use crate::part_store::PartStore;
 use crate::pb::omnisstream::v1 as pbv1;
 
-#[cfg(feature = "compression")]
-use std::collections::{HashMap, VecDeque};
-
-#[cfg(feature = "compression")]
-use std::sync::{Arc, Mutex};
-
-#[cfg(feature = "compression")]
-type ZstdSeekableReader = zstd_framed::ZstdReader<'static, std::io::BufReader<File>>;
-
-#[cfg(feature = "compression")]
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-enum ZstdDecoderCacheKey {
-    Digest(Blake3Digest),
-    RelativePath(String),
-}
-
-#[cfg(feature = "compression")]
-struct ZstdDecoderCache {
-    capacity: usize,
-    lru: VecDeque<ZstdDecoderCacheKey>,
-    map: HashMap<ZstdDecoderCacheKey, Arc<Mutex<ZstdSeekableReader>>>,
-}
-
-#[cfg(feature = "compression")]
-impl std::fmt::Debug for ZstdDecoderCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZstdDecoderCache")
-            .field("capacity", &self.capacity)
-            .field("entries", &self.map.len())
-            .finish()
-    }
-}
-
-#[cfg(feature = "compression")]
-impl ZstdDecoderCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            lru: VecDeque::new(),
-            map: HashMap::new(),
+impl Manifest {
+    /// Recompute the native repository version from the ordered part list.
+    /// This checks metadata only. Reads must still verify the stored bytes.
+    #[doc(hidden)]
+    pub fn native_object_version(&self) -> Result<Blake3Digest, ReaderError> {
+        self.validate_basic()?;
+        let mut entries = Vec::with_capacity(self.parts_len());
+        for part in &self.pb().parts {
+            entries.push(ObjectVersionEntry {
+                part_number: part.part_number,
+                length: part.length,
+                blake3_256: blake3_digest_from_part(part)?,
+            });
         }
-    }
-
-    fn touch(&mut self, key: &ZstdDecoderCacheKey) {
-        if let Some(idx) = self.lru.iter().position(|k| k == key) {
-            let _ = self.lru.remove(idx);
-        }
-        self.lru.push_back(key.clone());
-    }
-
-    fn get(&mut self, key: &ZstdDecoderCacheKey) -> Option<Arc<Mutex<ZstdSeekableReader>>> {
-        let v = Arc::clone(self.map.get(key)?);
-        self.touch(key);
-        Some(v)
-    }
-
-    fn insert(
-        &mut self,
-        key: ZstdDecoderCacheKey,
-        reader: Arc<Mutex<ZstdSeekableReader>>,
-    ) -> Arc<Mutex<ZstdSeekableReader>> {
-        self.map.insert(key.clone(), Arc::clone(&reader));
-        self.touch(&key);
-
-        while self.map.len() > self.capacity {
-            let Some(old) = self.lru.pop_front() else {
-                break;
-            };
-            let _ = self.map.remove(&old);
-        }
-
-        reader
+        Ok(compute_object_version(&entries))
     }
 }
 
@@ -88,8 +32,6 @@ impl ZstdDecoderCache {
 pub(crate) struct PartResolver {
     base_dir: PathBuf,
     part_store: Option<PartStore>,
-    #[cfg(feature = "compression")]
-    zstd_decoder_cache: Arc<Mutex<ZstdDecoderCache>>,
 }
 
 impl PartResolver {
@@ -97,8 +39,6 @@ impl PartResolver {
         Self {
             base_dir: base_dir.as_ref().to_path_buf(),
             part_store: None,
-            #[cfg(feature = "compression")]
-            zstd_decoder_cache: Arc::new(Mutex::new(ZstdDecoderCache::new(128))),
         }
     }
 
@@ -120,58 +60,6 @@ impl PartResolver {
         let blake3 = blake3_digest_from_part(part)?;
         Ok(part_store.open(blake3)?)
     }
-
-    #[cfg(feature = "compression")]
-    fn open_zstd_seekable_decoder(
-        &self,
-        part: &pbv1::PartMeta,
-    ) -> Result<Arc<Mutex<ZstdSeekableReader>>, ReaderError> {
-        let (key, mut f) = if !part.relative_path.is_empty() {
-            let path = self.base_dir.join(&part.relative_path);
-            (
-                ZstdDecoderCacheKey::RelativePath(part.relative_path.clone()),
-                File::open(path)?,
-            )
-        } else {
-            let digest = blake3_digest_from_part(part)?;
-            let Some(part_store) = &self.part_store else {
-                return Err(ReaderError::NoPartStoreForDigest);
-            };
-            (
-                ZstdDecoderCacheKey::Digest(digest),
-                part_store.open(digest)?,
-            )
-        };
-
-        {
-            let mut cache = match self.zstd_decoder_cache.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            if let Some(hit) = cache.get(&key) {
-                return Ok(hit);
-            }
-        }
-
-        let table = zstd_framed::table::read_seek_table(&mut f)?;
-        let builder = zstd_framed::ZstdReader::builder(f);
-        let builder = if let Some(table) = table {
-            builder.with_seek_table(table)
-        } else {
-            builder
-        };
-        let reader = builder.build()?;
-        let reader = Arc::new(Mutex::new(reader));
-
-        let mut cache = match self.zstd_decoder_cache.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        if let Some(existing) = cache.get(&key) {
-            return Ok(existing);
-        }
-        Ok(cache.insert(key, reader))
-    }
 }
 
 pub(crate) fn cat(
@@ -179,41 +67,61 @@ pub(crate) fn cat(
     resolver: &PartResolver,
     out: &mut impl Write,
 ) -> Result<(), ReaderError> {
-    manifest.validate_basic()?;
+    range(manifest, resolver, 0, manifest.pb().object_length, out)
+}
 
-    for part in &manifest.pb().parts {
-        match part.compression {
-            c if c == pbv1::CompressionAlgorithm::None as i32 => {
-                let mut f = resolver.open_part(part)?;
-                copy_exact(&mut f, out, part.stored_length)?;
-            }
-            c if c == pbv1::CompressionAlgorithm::ZstdSeekable as i32 => {
-                #[cfg(feature = "compression")]
-                {
-                    let decoder = resolver.open_zstd_seekable_decoder(part)?;
-                    let mut decoder = match decoder.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    decoder.seek(SeekFrom::Start(0))?;
-                    copy_exact(&mut *decoder, out, part.length)?;
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    return Err(ReaderError::UnsupportedCompression {
-                        part_number: part.part_number,
-                        compression: c,
-                    });
-                }
-            }
-            c => {
-                return Err(ReaderError::UnsupportedCompression {
-                    part_number: part.part_number,
-                    compression: c,
-                });
-            }
-        }
+// Read each touched part once. Retain only the requested stored bytes until
+// both hashes and the exact length pass, so a replaced file cannot change
+// the bytes between validation and output. Large snapshots spill to disk.
+fn checked_slice(
+    resolver: &PartResolver,
+    part: &pbv1::PartMeta,
+    start: u64,
+    len: u64,
+) -> Result<tempfile::SpooledTempFile, ReaderError> {
+    let end = start
+        .checked_add(len)
+        .ok_or(ReaderError::RangeOutOfBounds)?;
+    if end > part.stored_length {
+        return Err(ReaderError::RangeOutOfBounds);
     }
+    let mut snapshot = tempfile::spooled_tempfile(8 * 1024 * 1024);
+    let mut file = resolver.open_part(part)?;
+    let summary = hash_reader_exact(&mut file, part.stored_length, |pos, chunk| {
+        let n = chunk.len() as u64;
+        let lo = start.saturating_sub(pos).min(n) as usize;
+        let hi = end.saturating_sub(pos).min(n) as usize;
+        if lo < hi {
+            snapshot.write_all(&chunk[lo..hi])?;
+        }
+        Ok(())
+    })?;
+    check_digests(part, &summary)?;
+    snapshot.rewind()?;
+    Ok(snapshot)
+}
+
+fn check_digests(part: &pbv1::PartMeta, summary: &HashSummary) -> Result<(), ReaderError> {
+    let expected_crc32c = crc32c_digest_from_part(part)?;
+    let expected_blake3 = blake3_digest_from_part(part)?;
+
+    if summary.crc32c.to_be_bytes() != expected_crc32c.to_be_bytes() {
+        return Err(ReaderError::HashMismatch {
+            part_number: part.part_number,
+            alg: "crc32c",
+            expected_hex: expected_crc32c.to_be_hex(),
+            actual_hex: summary.crc32c.to_be_hex(),
+        });
+    }
+    if summary.blake3_256.as_bytes() != expected_blake3.as_bytes() {
+        return Err(ReaderError::HashMismatch {
+            part_number: part.part_number,
+            alg: "blake3-256",
+            expected_hex: expected_blake3.to_hex(),
+            actual_hex: summary.blake3_256.to_hex(),
+        });
+    }
+
     Ok(())
 }
 
@@ -228,30 +136,11 @@ pub(crate) fn verify(
         .par_iter()
         .try_fold(
             || 0_u64,
-            |acc, part| {
+            |acc, part| -> Result<u64, ReaderError> {
                 let mut f = resolver.open_part(part)?;
-                let summary = hash_reader_exact(&mut f, part.stored_length)?;
+                let summary = hash_reader_exact(&mut f, part.stored_length, |_, _| Ok(()))?;
 
-                let expected_crc32c = crc32c_digest_from_part(part)?;
-                let expected_blake3 = blake3_digest_from_part(part)?;
-
-                if summary.crc32c.to_be_bytes() != expected_crc32c.to_be_bytes() {
-                    return Err(ReaderError::HashMismatch {
-                        part_number: part.part_number,
-                        alg: "crc32c",
-                        expected_hex: expected_crc32c.to_be_hex(),
-                        actual_hex: summary.crc32c.to_be_hex(),
-                    });
-                }
-                if summary.blake3_256.as_bytes() != expected_blake3.as_bytes() {
-                    return Err(ReaderError::HashMismatch {
-                        part_number: part.part_number,
-                        alg: "blake3-256",
-                        expected_hex: expected_blake3.to_hex(),
-                        actual_hex: summary.blake3_256.to_hex(),
-                    });
-                }
-
+                check_digests(part, &summary)?;
                 Ok(acc.saturating_add(part.stored_length))
             },
         )
@@ -304,20 +193,23 @@ pub(crate) fn range(
 
         match part.compression {
             c if c == pbv1::CompressionAlgorithm::None as i32 => {
-                let mut f = resolver.open_part(part)?;
-                f.seek(SeekFrom::Start(within))?;
-                copy_exact(&mut f, out, to_read)?;
+                let mut verified = checked_slice(resolver, part, within, to_read)?;
+                copy_exact(&mut verified, out, to_read)?;
             }
             c if c == pbv1::CompressionAlgorithm::ZstdSeekable as i32 => {
                 #[cfg(feature = "compression")]
                 {
-                    let decoder = resolver.open_zstd_seekable_decoder(part)?;
-                    let mut decoder = match decoder.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    decoder.seek(SeekFrom::Start(within))?;
-                    copy_exact(&mut *decoder, out, to_read)?;
+                    let mut verified = checked_slice(resolver, part, 0, part.stored_length)?;
+                    let table = zstd_framed::table::read_seek_table(&mut verified)?;
+                    verified.rewind()?;
+                    let builder = zstd_framed::ZstdReader::builder(verified);
+                    let mut decoder = match table {
+                        Some(table) => builder.with_seek_table(table),
+                        None => builder,
+                    }
+                    .build()?;
+                    decoder.seek(io::SeekFrom::Start(within))?;
+                    copy_exact(&mut decoder, out, to_read)?;
                 }
                 #[cfg(not(feature = "compression"))]
                 {
@@ -378,10 +270,14 @@ fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, mut n: u64) -> io
     Ok(())
 }
 
-fn hash_reader_exact(reader: &mut impl Read, n: u64) -> Result<HashSummary, ReaderError> {
+fn hash_reader_exact(
+    reader: &mut impl Read,
+    n: u64,
+    consume: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> Result<HashSummary, ReaderError> {
     let summary = {
         let mut limited = reader.take(n);
-        let summary = hash_reader(&mut limited)?;
+        let summary = hash_reader_with(&mut limited, consume)?;
         if summary.len != n {
             return Err(ReaderError::UnexpectedEof);
         }
@@ -653,5 +549,81 @@ mod tests {
         let resolver = PartResolver::new(&base_dir);
 
         verify(&manifest, &resolver).unwrap();
+    }
+
+    #[test]
+    fn range_checks_the_entire_touched_part_only() {
+        let (_tmp, dir) = copy_vector_to_temp("vector-minimal");
+        let manifest = load_manifest("vector-minimal");
+        let resolver = PartResolver::new(&dir);
+        let first = &manifest.pb().parts[0];
+        let path = dir.join(&first.relative_path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mut out = Vec::new();
+        assert!(bytes.len() > 1);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            range(&manifest, &resolver, 0, 1, &mut out),
+            Err(ReaderError::HashMismatch { .. })
+        ));
+        assert!(out.is_empty());
+        assert!(cat(&manifest, &resolver, &mut out).is_err());
+        assert!(out.is_empty());
+        range(&manifest, &resolver, first.length, 1, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn range_rejects_a_mismatched_blake3_even_with_valid_crc() {
+        let (_tmp, dir) = copy_vector_to_temp("vector-minimal");
+        let mut pb = load_manifest("vector-minimal").into_pb();
+        let hash = pb.parts[0]
+            .hashes
+            .iter_mut()
+            .find(|h| h.alg == pbv1::HashAlgorithm::Blake3256 as i32)
+            .unwrap();
+        hash.digest[0] ^= 1;
+        let mut out = Vec::new();
+        let result = range(&Manifest::new(pb), &PartResolver::new(&dir), 0, 1, &mut out);
+        assert!(matches!(
+            result,
+            Err(ReaderError::HashMismatch {
+                alg: "blake3-256",
+                ..
+            })
+        ));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn large_checked_slices_spill_and_survive_source_replacement() {
+        let (_tmp, dir) = copy_vector_to_temp("vector-minimal");
+        let mut part = load_manifest("vector-minimal").into_pb().parts.remove(0);
+        let mut bytes = vec![42; 8 * 1024 * 1024 + 17];
+        bytes[65536] = 11;
+        let path = dir.join(&part.relative_path);
+        std::fs::write(&path, &bytes).unwrap();
+        part.length = bytes.len() as u64;
+        part.stored_length = part.length;
+        for h in &mut part.hashes {
+            if h.alg == pbv1::HashAlgorithm::Blake3256 as i32 {
+                h.digest = blake3::hash(&bytes).as_bytes().to_vec();
+            } else if h.alg == pbv1::HashAlgorithm::Crc32c as i32 {
+                h.digest = crc32c::crc32c(&bytes).to_be_bytes().to_vec();
+            }
+        }
+        let resolver = PartResolver::new(&dir);
+        let mut snapshot = checked_slice(&resolver, &part, 0, part.length).unwrap();
+        assert!(snapshot.is_rolled());
+        let mut tiny = checked_slice(&resolver, &part, 65535, 3).unwrap();
+        assert!(!tiny.is_rolled());
+        std::fs::write(path, b"changed").unwrap();
+        let mut out = Vec::new();
+        tiny.read_to_end(&mut out).unwrap();
+        assert_eq!(&out, &[42, 11, 42]);
+        out.clear();
+        snapshot.read_to_end(&mut out).unwrap();
+        assert_eq!(out, bytes);
     }
 }

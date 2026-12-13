@@ -251,6 +251,11 @@ pub unsafe extern "C" fn os_partstore_get(
         let mut f = handle.inner.open(blake).map_err(map_io)?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).map_err(map_io)?;
+        // Verify the same buffer whose ownership passes to the caller.
+        if !blake.matches_bytes(&buf) {
+            set_last_error("stored part failed BLAKE3 verification");
+            return Err(OS_CORRUPT_DATA);
+        }
         write_owned_bytes(out_bytes, buf);
         Ok(())
     })
@@ -562,6 +567,35 @@ mod tests {
             os_owned_bytes_free(&mut out_bytes);
             os_partstore_close(store);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partstore_get_rejects_changed_bytes_and_clears_output() {
+        let dir = temp_test_dir("damaged_part");
+        let root = span_from_bytes(dir.to_str().unwrap().as_bytes());
+        let mut store = ptr::null_mut();
+        assert_eq!(unsafe { os_partstore_open(root, &mut store) }, OS_OK);
+        let mut digest = OsDigest { bytes: [0; 32] };
+        assert_eq!(
+            unsafe { os_partstore_put(store, span_from_bytes(b"payload"), &mut digest) },
+            OS_OK
+        );
+        let id = omnisstream::api::Blake3Digest::from_bytes(digest.bytes).to_hex();
+        let part = dir.join(&id[..2]).join(&id[2..4]).join(&id);
+        for damaged in [b"Payload".as_slice(), b"payloa", b"payload!", b""] {
+            std::fs::write(&part, damaged).unwrap();
+            let mut out = OsOwnedBytes {
+                ptr: std::ptr::NonNull::<c_uchar>::dangling().as_ptr(),
+                len: 99,
+            };
+            let rc = unsafe { os_partstore_get(store, &digest, &mut out) };
+            assert_eq!(rc, OS_CORRUPT_DATA);
+            assert!(out.ptr.is_null());
+            assert_eq!(out.len, 0);
+            assert!(last_error_string().contains("BLAKE3"));
+        }
+        unsafe { os_partstore_close(store) };
         std::fs::remove_dir_all(dir).unwrap();
     }
 
