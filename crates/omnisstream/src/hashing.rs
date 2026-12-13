@@ -34,6 +34,11 @@ impl Blake3Digest {
         &self.0
     }
 
+    #[doc(hidden)]
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        blake3_256_bytes(bytes) == *self
+    }
+
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
     }

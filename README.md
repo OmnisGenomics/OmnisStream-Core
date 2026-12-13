@@ -30,6 +30,14 @@ from it. A one-byte range can therefore read a full part. Use `verify` to
 check all parts, including ones outside a requested range. A failed stream
 may already contain a valid prefix. Discard that output on error.
 
+The `*-object` commands require an explicit `latest` pointer. They check the
+requested object ID and recompute the native version from the ordered part
+numbers, logical lengths and BLAKE3 digests, including relative-path parts.
+Keep a trusted copy of the selected version and metadata. A valid older
+pointer can still select older data. For a missing pointer or a store with
+external version names, reconcile against trusted records before using
+`verify`, `cat` or `range` with an explicit manifest path.
+
 Each read stages the requested portion of an uncompressed part or the full
 stored bytes of a compressed part. Snapshots larger than 8 MiB spill to
 temporary storage. Concurrent reads can each require this space.

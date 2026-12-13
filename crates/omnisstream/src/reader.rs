@@ -6,8 +6,27 @@ use rayon::prelude::*;
 
 use crate::hashing::{hash_reader_with, Blake3Digest, Crc32c, HashSummary};
 use crate::manifest::{Manifest, ManifestValidationError};
+use crate::object_version::{compute_object_version, ObjectVersionEntry};
 use crate::part_store::PartStore;
 use crate::pb::omnisstream::v1 as pbv1;
+
+impl Manifest {
+    /// Recompute the native repository version from the ordered part list.
+    /// This checks metadata only. Reads must still verify the stored bytes.
+    #[doc(hidden)]
+    pub fn native_object_version(&self) -> Result<Blake3Digest, ReaderError> {
+        self.validate_basic()?;
+        let mut entries = Vec::with_capacity(self.parts_len());
+        for part in &self.pb().parts {
+            entries.push(ObjectVersionEntry {
+                part_number: part.part_number,
+                length: part.length,
+                blake3_256: blake3_digest_from_part(part)?,
+            });
+        }
+        Ok(compute_object_version(&entries))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PartResolver {
