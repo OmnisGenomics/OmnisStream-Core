@@ -1,13 +1,23 @@
 use std::{collections::HashSet, path::Path};
 
+use std::sync::OnceLock;
+
 use prost::Message as _;
 
 use crate::hashing::Blake3Digest;
 use crate::pb::omnisstream::v1 as pbv1;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Manifest {
     pb: pbv1::ObjectManifest,
+    // No mutable protobuf access. Each new or decoded manifest starts unchecked.
+    validation: OnceLock<Result<(), ManifestValidationError>>,
+}
+
+impl PartialEq for Manifest {
+    fn eq(&self, other: &Self) -> bool {
+        self.pb == other.pb
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +29,10 @@ pub struct PartSpan {
 
 impl Manifest {
     pub(crate) fn new(pb: pbv1::ObjectManifest) -> Self {
-        Self { pb }
+        Self {
+            pb,
+            validation: OnceLock::new(),
+        }
     }
 
     pub(crate) fn pb(&self) -> &pbv1::ObjectManifest {
@@ -41,7 +54,9 @@ impl Manifest {
     }
 
     pub fn validate_basic(&self) -> Result<(), ManifestValidationError> {
-        validate_manifest_basic(&self.pb)
+        self.validation
+            .get_or_init(|| validate_manifest_basic(&self.pb))
+            .clone()
     }
 
     pub fn object_id(&self) -> &str {
@@ -120,7 +135,7 @@ pub enum ManifestDecodeError {
     Decode(#[from] prost::DecodeError),
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ManifestValidationError {
     #[error("manifest_version must be SemVer MAJOR.MINOR.PATCH with supported schema 0.1.x; got {manifest_version:?}")]
     InvalidManifestVersion { manifest_version: String },
@@ -671,5 +686,20 @@ mod tests {
                 length: 1,
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod validation_identity {
+    use super::*;
+    #[test]
+    fn validation_is_local_to_the_immutable_value() {
+        let first = Manifest::new(pbv1::ObjectManifest::default());
+        let second = Manifest::from_pb_bytes(&first.to_pb_bytes()).unwrap();
+        assert!(first.validate_basic().is_err());
+        assert!(first.validation.get().is_some());
+        assert_eq!(first, second);
+        assert!(second.validation.get().is_none());
+        assert!(second.validate_basic().is_err());
     }
 }

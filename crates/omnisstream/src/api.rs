@@ -8,6 +8,8 @@ pub use crate::hashing::{Blake3Digest, Crc32c, HashSummary};
 pub use crate::manifest::PartSpan;
 pub use crate::manifest::{Manifest, ManifestDecodeError, ManifestValidationError};
 pub use crate::part_store::PartStore;
+#[doc(hidden)]
+pub use crate::reader::{ReadIndex, ReadPart};
 pub use crate::reader::{ReaderError, VerifySummary};
 pub use crate::repo::{IngestError, IngestResult};
 pub use crate::upload::UploadError;
