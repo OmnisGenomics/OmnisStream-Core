@@ -74,6 +74,9 @@ impl UploadManager {
                 && existing.crc32c_be_hex == crc32c.to_be_hex()
                 && existing.length == len
             {
+                // The session records the earlier PUT. The stored part may
+                // have disappeared or changed since that acknowledgement.
+                self.part_store.put_bytes_with_digest(blake3, bytes)?;
                 return Ok(existing.blake3_256_hex.clone());
             }
             return Err(UploadError::PartConflict { part_number });
@@ -101,32 +104,17 @@ impl UploadManager {
     pub fn complete(&self, upload_id: &str) -> Result<(Manifest, String), UploadError> {
         let mut session = self.load_session(upload_id)?;
 
-        match session.state {
-            SessionState::Complete => {
-                let manifest_path = self.session_dir(upload_id).join("manifest.pb");
-                let bytes = std::fs::read(&manifest_path)?;
-                let manifest = Manifest::from_pb_bytes(&bytes)?;
-                return Ok((manifest, session.object_version_hex()?));
-            }
+        let replay = match session.state {
             SessionState::Aborted => return Err(UploadError::Aborted),
-            SessionState::Pending => {}
-        }
+            SessionState::Complete => true,
+            SessionState::Pending => false,
+        };
 
         if session.parts.is_empty() {
             return Err(UploadError::NoPartsUploaded);
         }
 
-        let mut version_entries = Vec::with_capacity(session.parts.len());
-        for (part_number, part) in &session.parts {
-            version_entries.push(ObjectVersionEntry {
-                part_number: *part_number,
-                length: part.length,
-                blake3_256: decode_blake3_hex(&part.blake3_256_hex)?,
-            });
-        }
-        let object_version = compute_object_version(&version_entries);
-        let object_version_hex = object_version.to_hex();
-
+        let object_version_hex = session.object_version_hex()?;
         let mut parts_pb = Vec::with_capacity(session.parts.len());
         let mut offset = 0_u64;
         for (part_number, part) in &session.parts {
@@ -159,9 +147,11 @@ impl UploadManager {
             offset = offset.saturating_add(part.length);
         }
 
-        session.state = SessionState::Complete;
-        session.updated_unix_ms = unix_ms_now();
-        session.committed_unix_ms = Some(session.updated_unix_ms);
+        if !replay {
+            session.state = SessionState::Complete;
+            session.updated_unix_ms = unix_ms_now();
+            session.committed_unix_ms = Some(session.updated_unix_ms);
+        }
 
         let manifest_pb = pbv1::ObjectManifest {
             manifest_version: "0.1.0".to_string(),
@@ -186,14 +176,34 @@ impl UploadManager {
         let manifest = Manifest::new(manifest_pb);
         manifest.validate_basic()?;
 
-        let manifest_bytes = manifest.to_pb_bytes();
-        atomic_write_bytes(
-            &self.session_dir(upload_id).join("manifest.pb"),
-            &manifest_bytes,
-        )?;
-        self.save_session(upload_id, &session)?;
+        let path = self.session_dir(upload_id).join("manifest.pb");
+        if replay {
+            let saved = Manifest::from_pb_bytes(&std::fs::read(&path)?)?;
+            if saved != manifest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "completed manifest differs from upload session",
+                )
+                .into());
+            }
+        }
+        self.verify_parts(&manifest)?;
+        if !replay {
+            atomic_write_bytes(&path, &manifest.to_pb_bytes())?;
+            self.save_session(upload_id, &session)?;
+        }
 
         Ok((manifest, object_version_hex))
+    }
+
+    fn verify_parts(&self, manifest: &Manifest) -> Result<(), UploadError> {
+        let resolver =
+            crate::reader::PartResolver::new(&self.root).with_part_store(self.part_store.clone());
+        crate::reader::verify(manifest, &resolver).map_err(|e| match e {
+            crate::reader::ReaderError::Io(err) => err,
+            other => io::Error::new(io::ErrorKind::InvalidData, other),
+        })?;
+        Ok(())
     }
 
     fn load_session(&self, upload_id: &str) -> Result<SessionFile, UploadError> {
@@ -204,6 +214,9 @@ impl UploadManager {
             return Err(UploadError::NotFound);
         };
         let mut session: SessionFile = serde_json::from_str(&s)?;
+        if session.upload_id != upload_id {
+            return Err(UploadError::InvalidUploadId);
+        }
         self.recover_session_state(upload_id, &mut session)?;
         Ok(session)
     }
@@ -232,19 +245,41 @@ impl UploadManager {
         let dir = self.session_dir(upload_id);
         let manifest_path = dir.join("manifest.pb");
 
-        if manifest_path.is_file() {
+        if manifest_path.is_file() && matches!(session.state, SessionState::Pending) {
             let bytes = std::fs::read(&manifest_path)?;
             let manifest = Manifest::from_pb_bytes(&bytes)?;
             manifest.validate_basic()?;
 
-            // Crash recovery: derive COMPLETE state from the finalized manifest artifact.
-            if !matches!(session.state, SessionState::Complete) {
-                session.state = SessionState::Complete;
-                if let Some(commit) = &manifest.pb().commit {
-                    session.committed_unix_ms = Some(commit.committed_unix_ms);
-                }
-                self.save_session(upload_id, session)?;
+            // A crash may leave a finalized manifest and a pending session.
+            // Only recover this upload's commitment to these exact parts.
+            let pb = manifest.pb();
+            let version = session.object_version_hex()?;
+            let commit = pb.commit.as_ref().filter(|c| c.commit_id == version);
+            let upload = pb
+                .upload_session
+                .as_ref()
+                .filter(|s| s.upload_id == upload_id);
+            let (Some(commit), Some(upload)) = (commit, upload) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "manifest does not match pending upload",
+                )
+                .into());
+            };
+            if pb.object_id != session.object_id
+                || upload.updated_unix_ms != commit.committed_unix_ms
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "manifest does not match pending upload",
+                )
+                .into());
             }
+            self.verify_parts(&manifest)?;
+            session.state = SessionState::Complete;
+            session.updated_unix_ms = commit.committed_unix_ms;
+            session.committed_unix_ms = Some(commit.committed_unix_ms);
+            self.save_session(upload_id, session)?;
             return Ok(());
         }
 
@@ -402,6 +437,38 @@ mod tests {
         let etag1 = uploads.put_part(&upload_id, 1, b"hello").unwrap();
         let etag2 = uploads.put_part(&upload_id, 1, b"hello").unwrap();
         assert_eq!(etag1, etag2);
+    }
+
+    #[test]
+    fn duplicate_put_and_completion_check_parts_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PartStore::new(dir.path().join("parts")).unwrap();
+        let uploads = UploadManager::new(dir.path().join("uploads"), store.clone()).unwrap();
+        let id = uploads.create("fixture").unwrap();
+        let hash = uploads.put_part(&id, 1, b"hello").unwrap();
+        let part = store.root().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+        let manifest = uploads.session_dir(&id).join("manifest.pb");
+        std::fs::write(&part, b"Hello").unwrap();
+        assert!(uploads.put_part(&id, 1, b"hello").is_err());
+        assert!(uploads.complete(&id).is_err());
+        assert!(!manifest.exists());
+        std::fs::remove_file(&part).unwrap();
+        assert!(uploads.complete(&id).is_err());
+        assert_eq!(uploads.put_part(&id, 1, b"hello").unwrap(), hash);
+        let pending = std::fs::read(uploads.session_path(&id)).unwrap();
+        let original = uploads.complete(&id).unwrap();
+        for bad in [b"Hello".as_slice(), b"hell", b"hello!"] {
+            std::fs::write(&part, bad).unwrap();
+            assert!(uploads.complete(&id).is_err());
+        }
+        std::fs::write(uploads.session_path(&id), &pending).unwrap();
+        assert!(uploads.complete(&id).is_err());
+        assert_eq!(std::fs::read(uploads.session_path(&id)).unwrap(), pending);
+        std::fs::write(&part, b"hello").unwrap();
+        assert_eq!(uploads.complete(&id).unwrap(), original);
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(uploads.complete(&id).is_err());
+        assert!(!manifest.exists());
     }
 
     #[test]

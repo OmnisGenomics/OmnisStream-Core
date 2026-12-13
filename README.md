@@ -4,12 +4,11 @@ Store a byte stream in content-addressed parts, verify it against a manifest,
 and reconstruct the full object or a byte range. The Rust library, CLI and
 C interface share the same storage format.
 
-**Try the full stack.** The [Apache 2.0 developer preview](https://github.com/OmnisGenomics/OmnisStream-Core/releases/tag/preview-2026-12-12)
-includes Spec, Core, Adapters, Service and Performance in one source archive.
-On Linux, follow the [quick start](https://github.com/OmnisGenomics/OmnisStream-Core/blob/preview-2026-12-12/README.md#try-a-fastq-round-trip)
-and run `sh try-preview.sh` from the extracted directory. The example uses
-synthetic FASTQ records to test reconstruction, HTTP range reads and corruption
-detection.
+> [!WARNING]
+> **Data integrity advisory** · Core v0.1.0 and the December 12 source preview
+> can return damaged data without an error. Keep original files, pause writes
+> and follow the [verification and recovery instructions](https://github.com/OmnisGenomics/OmnisStream-Core/issues/9)
+> before trusting an export. This branch is under qualification.
 
 The canonical specification is vendored as a git submodule at `spec/omnisstream-spec`.
 
