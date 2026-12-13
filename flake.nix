@@ -66,6 +66,14 @@
               runHook postInstall
             '';
 
+            postInstall = ''
+              notices="$out/share/omnisstream"
+              install -Dm644 -t "$notices" LICENSE NOTICE
+              ${pkgs.python3}/bin/python3 tools/release_notices.py \
+                --lock Cargo.lock --vendor "$cargoDeps" \
+                --output "$notices/THIRD_PARTY_NOTICES.txt"
+            '';
+
             doCheck = false;
 
             meta = {
@@ -76,11 +84,12 @@
             };
           };
 
-          release-archive = pkgs.runCommand "omnisstream-core-release-${version}" { nativeBuildInputs = [ pkgs.zip ]; } ''
+          release-archive = pkgs.runCommand "omnisstream-core-release-${version}" { nativeBuildInputs = [ pkgs.zip pkgs.unzip ]; } ''
             set -euo pipefail
 
             package_dir="$out/pkg-${targetTriple}"
             mkdir -p "$package_dir"
+            cp ${omnisstream-core}/share/omnisstream/{LICENSE,NOTICE,THIRD_PARTY_NOTICES.txt} "$package_dir/"
 
             cp ${omnisstream-core}/bin/omnisstream "$package_dir/omnisstream"
             cp ${omnisstream-core}/bin/omnisstream_bench "$package_dir/omnisstream_bench"
@@ -90,13 +99,18 @@
 
             (
               cd "$package_dir"
+              export LC_ALL=C
               sha256sum * > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
+              TZ=UTC touch -t 198001010000 ./*
               zip -X "$out/omnisstream-v${version}-${targetTriple}.zip" *
             )
 
             (
               cd "$out"
+              unzip -tq *.zip
               sha256sum *.zip > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
             )
           '';
         in
@@ -185,6 +199,7 @@
         in
         {
           package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          release-archive = self.packages.${pkgs.stdenv.hostPlatform.system}.release-archive;
           spec-pin = mkSimpleCheck "spec-pin" ''
             echo "SPEC_PIN.txt=$(cat SPEC_PIN.txt)"
             echo "spec=${specRev}"

@@ -541,7 +541,7 @@ fn write_deterministic_file(path: &Path, size: u64) -> io::Result<()> {
 
     while remaining > 0 {
         // Fill buffer deterministically (fast enough for our harness).
-        for chunk in buf.chunks_exact_mut(8) {
+        for chunk in buf.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
         }
 

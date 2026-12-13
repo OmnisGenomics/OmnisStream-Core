@@ -1,10 +1,13 @@
 # OmnisStream Core
 
-Rust workspace implementing the OmnisStream core formats plus storage primitives.
+Store a byte stream in content-addressed parts, verify it against a manifest,
+and reconstruct the full object or a byte range. The Rust library, CLI and
+C interface share the same storage format.
 
 The canonical specification is vendored as a git submodule at `spec/omnisstream-spec`.
 
-Performance benchmarks live in the OmnisStream Service repo: https://github.com/OmnisGenomics/omnisstream-service#benchmarks
+For a local benchmark, see the `omnisstream_bench` crate. The custom ingest
+backend API remains experimental.
 
 ## What’s in here
 
@@ -38,7 +41,7 @@ nix flake check
 cd spec/omnisstream-spec
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -e tools/validator
+pip install -e tools/validator 'protobuf>=6.30.2'
 python -m unittest discover -s tools/validator/tests
 ```
 
@@ -67,26 +70,34 @@ nix flake check
 
 ## Quick start with release artifacts
 
-Download the zip for your platform from GitHub Releases:
+**Using v0.1.0?** Follow the [corrected checksum instructions](docs/releases/v0.1.0/README.md).
+The original manifests contain escaped line breaks. Use the files there to verify
+the original ZIP and its contents.
+
+For subsequent builds, download the ZIPs and their checksums
+from the same release.
 
 Linux x86_64: `omnisstream-vX.Y.Z-x86_64-unknown-linux-gnu.zip`
 
-Unzip and run:
+Verify the archive before extraction. Use an empty destination and check
+the files inside before running the CLI. Run this in a directory containing the single Linux ZIP and the corresponding
+SHA256SUMS file produced by the local release build.
 
 ```sh
-./omnisstream version
-./omnisstream --help
+set -eu
+sha256sum --strict -c SHA256SUMS
+dest=$(mktemp -d)
+unzip -q ./*.zip -d "$dest"
+(
+  cd "$dest"
+  sha256sum --strict -c SHA256SUMS
+  ./omnisstream version
+  ./omnisstream --help
+)
 ```
 
-Verify the downloaded zips against the published SHA256SUMS, then after unzip verify the package contents SHA256SUMS:
-
-```sh
-# In the directory containing the downloaded release assets:
-sha256sum -c SHA256SUMS
-
-# After unzip:
-sha256sum -c SHA256SUMS
-```
+Build the release archive with `nix build .#release-archive`. It includes
+the project license, NOTICE and [dependency notices](tools/RELEASE_NOTICES.md).
 
 ## CLI (development)
 
@@ -129,6 +140,7 @@ the flake shell first:
 
 ```sh
 nix develop
+cargo check
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
