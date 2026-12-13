@@ -1,0 +1,17 @@
+[package]
+name = "omnisstream_uring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+io-uring.workspace = true
+libc.workspace = true
+omnisstream_backend_api = { git = "https://github.com/OmnisGenomics/OmnisStream-Core", rev = "6bf5b2892de695b54462b588824da9aa8c46bfea" }
+
+[dev-dependencies]
+tempfile.workspace = true
+omnisstream = { git = "https://github.com/OmnisGenomics/OmnisStream-Core", rev = "6bf5b2892de695b54462b588824da9aa8c46bfea", features = ["backend-unstable"] }
+

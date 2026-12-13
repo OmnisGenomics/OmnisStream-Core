@@ -1,6 +1,4 @@
-/target
-**/*.rs.bk
-.DS_Store
-.idea
-.vscode
-bench.json
+/target/
+.venv/
+__pycache__/
+*.egg-info/

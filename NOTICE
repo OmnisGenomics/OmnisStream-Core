@@ -1,8 +1,9 @@
-OmnisStream Core
-
+OmnisStream developer preview
 Copyright 2025 OmnisGenomics
 
-Licensed under the Apache License, Version 2.0 (the "License").
-You may obtain a copy of the License at
+This preview includes OmnisStream Spec, Core, Adapters, Service and Performance.
+Contributors include omniscoder and midischwarz12.
 
-    http://www.apache.org/licenses/LICENSE-2.0
+The individual component notices and license texts are included in their
+respective directories. Third-party notices and license texts are retained
+with the sources to which they apply.

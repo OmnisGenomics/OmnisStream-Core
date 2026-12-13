@@ -1,0 +1,22 @@
+[workspace]
+members = [
+  "crates/omnisstream_uring",
+  "crates/omnisstream_enterprise_cli",
+  "crates/omnisstream_enterprise_bench",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/OmnisGenomics/OmnisStream-Core"
+
+[workspace.dependencies]
+anyhow = "1.0.95"
+clap = { version = "4.5.23", features = ["derive", "env"] }
+io-uring = "0.7.10"
+libc = "0.2.178"
+serde = { version = "1.0.216", features = ["derive"] }
+serde_json = "1.0.134"
+tempfile = "3.14.0"

@@ -1,0 +1,8 @@
+schema_version = 1
+
+# This repo (omnisstream-service) version.
+this_repo_version = "0.1.0"
+
+# Exact OmnisStream-Core revision used by Cargo and checked in CI.
+omnisstream_core_rev = "6bf5b2892de695b54462b588824da9aa8c46bfea"
+
